@@ -1,0 +1,631 @@
+diff --git a/brain/claude_code.py b/brain/claude_code.py
+index 6b69d0d..1fded45 100644
+--- a/brain/claude_code.py
++++ b/brain/claude_code.py
+@@ -101,6 +101,17 @@ def _supports(exe: str, flag: str) -> bool:
+     return flag in _help_cache[exe]
+ 
+ 
++def _isolation(exe: str) -> list[str]:
++    """Keep the user's own hooks, plugins and permission rules out of voice turns.
++
++    Skipping the "user" settings source does not touch the login. Refuse to
++    run without it rather than silently inherit a permissive setup.
++    """
++    if not _supports(exe, "--setting-sources"):
++        raise RuntimeError("Claude Code is out of date. Run `claude update`.")
++    return ["--setting-sources", "project,local"]
++
++
+ def _child_env() -> dict:
+     """Environment for the claude process, with API credentials removed.
+ 
+@@ -139,6 +150,7 @@ def complete(prompt: str, model: str | None = None, timeout: float = 90) -> str:
+         "--model", model or config.CLAUDE_CODE_MEMORY_MODEL,
+         "--system-prompt-file", str(system_file),
+         "--mcp-config", str(empty_mcp), "--strict-mcp-config",
++        *_isolation(exe),
+         "--disallowedTools", ",".join(_BLOCKED_BUILTINS + ("WebSearch", "WebFetch")),
+     ]
+     if _supports(exe, "--tools <"):
+@@ -203,6 +215,7 @@ class ClaudeCodeAgent:
+             "--model", config.CLAUDE_CODE_MODEL,
+             "--system-prompt-file", str(self.system_file),
+             "--mcp-config", str(self.mcp_file), "--strict-mcp-config",
++            *_isolation(self.exe),
+             "--allowedTools", ",".join(allowed),
+             "--disallowedTools", ",".join(_BLOCKED_BUILTINS),
+         ]
+diff --git a/config.py b/config.py
+index b693dff..4a52aca 100644
+--- a/config.py
++++ b/config.py
+@@ -563,7 +563,7 @@ SCREENSHOT_STRIP_FROM_HISTORY = True
+ # URL at startup rather than assuming. Reserve the address in the TP-Link
+ # admin if you want the bookmark to stay valid forever.
+ # --------------------------------------------------------------------------
+-WEB_ENABLED = True
++WEB_ENABLED = False
+ WEB_PORT = 8080
+ WEB_TOKEN = os.getenv("JARVIS_WEB_TOKEN", "")
+ 
+diff --git a/jarvis.py b/jarvis.py
+index 264ad00..0cd3fe4 100644
+--- a/jarvis.py
++++ b/jarvis.py
+@@ -25,6 +25,7 @@ class State(Enum):
+ 
+ 
+ RESET_PHRASES = {"reset", "reset.", "start over", "forget everything"}
++PAUSE_PHRASES = {"stop listening", "pause listening"}
+ 
+ 
+ def print_emit(kind: str, payload) -> None:
+@@ -63,6 +64,14 @@ def handle(agent, text: str, speaker=None, emit=print_emit) -> str:
+ 
+     speaker=None means print instead of speak (--text and --say modes).
+     """
++    from tools import _confirm
++
++    confirmed = _confirm.answer(text)
++    if confirmed is not None:
++        if speaker:
++            speaker.say(confirmed)
++        return confirmed
++
+     if text.strip().lower() in RESET_PHRASES:
+         agent.reset()
+         reply = "Memory cleared, sir."
+@@ -73,6 +82,12 @@ def handle(agent, text: str, speaker=None, emit=print_emit) -> str:
+     on_sentence = speaker.say if speaker else None
+     reply = agent.respond(text, on_sentence=on_sentence, emit=emit)
+ 
++    question = _confirm.question()
++    if question:
++        if speaker:
++            speaker.say(question)
++        reply = f"{reply} {question}".strip()
++
+     if agent.first_token_ms is not None:
+         emit("info", f"[first token {agent.first_token_ms:.0f}ms]")
+     return reply
+@@ -168,7 +183,7 @@ def capture_utterance(stream, emit=print_emit, on_level=None,
+ 
+ 
+ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+-                   text_queue=None) -> None:
++                   text_queue=None, paused=None) -> None:
+     """The real state machine: wake -> record -> Claude -> speak -> repeat.
+ 
+     emit(kind, payload) reports every transition and result. kinds are
+@@ -217,6 +232,16 @@ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+     def typed_waiting() -> bool:
+         return text_queue is not None and not text_queue.empty()
+ 
++    # Set by the UI button or by saying "stop listening". While set, the
++    # microphone stream is closed, so Windows stops showing it as in use.
++    if paused is None:
++        import threading
++
++        paused = threading.Event()
++
++    def interrupted() -> bool:
++        return paused.is_set() or typed_waiting()
++
+     def take_typed() -> str | None:
+         if text_queue is None:
+             return None
+@@ -242,6 +267,8 @@ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+ 
+     set_timer.set_announcer(speaker.say)
+ 
++    import time
++
+     state = State.IDLE
+     text = ""
+ 
+@@ -266,8 +293,22 @@ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+                     return
+                 try:
+                     if state is State.IDLE:
+-                        emit("state", "IDLE")
+-                        woke = detector.wait_for_wake(interrupt=typed_waiting)
++                        if paused.is_set() and not typed_waiting():
++                            from tools import _confirm
++
++                            _confirm.cancel()
++                            detector.close()
++                            emit("state", "PAUSED")
++                            while (paused.is_set() and not typed_waiting()
++                                   and not (should_stop and should_stop())):
++                                time.sleep(0.1)
++                            continue
++                        if paused.is_set():
++                            # Typing still works, without reopening the mic.
++                            woke = None
++                        else:
++                            emit("state", "IDLE")
++                            woke = detector.wait_for_wake(interrupt=interrupted)
+                         if woke is None:
+                             # Interrupted by something typed rather than said.
+                             typed = take_typed()
+@@ -282,7 +323,7 @@ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+                         emit("state", "LISTENING")
+                         text = capture_utterance(
+                             detector.stream, emit=emit, on_level=on_level,
+-                            interrupt=typed_waiting,
++                            interrupt=interrupted,
+                         )
+                         if not text and typed_waiting():
+                             text = take_typed() or ""
+@@ -294,7 +335,13 @@ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+                         emit("state", "THINKING")
+                         # handle() speaks each sentence as it completes, so
+                         # SPEAKING overlaps THINKING rather than following it.
+-                        reply = handle(agent, text, speaker, emit=emit)
++                        heard = text.strip().lower().rstrip(".!")
++                        if heard in PAUSE_PHRASES:
++                            paused.set()
++                            reply = "Microphone off. Press Resume when you want me."
++                            speaker.say(reply)
++                        else:
++                            reply = handle(agent, text, speaker, emit=emit)
+                         emit("jarvis", reply)
+                         state = State.SPEAKING
+ 
+@@ -305,7 +352,7 @@ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+                         speaker.wait()
+                         state = (
+                             State.FOLLOW_UP
+-                            if config.FOLLOW_UP_ENABLED
++                            if config.FOLLOW_UP_ENABLED and not paused.is_set()
+                             else State.IDLE
+                         )
+ 
+@@ -320,7 +367,7 @@ def run_voice_loop(emit=print_emit, on_level=None, should_stop=None,
+                             emit=emit,
+                             on_level=on_level,
+                             start_timeout=config.FOLLOW_UP_WINDOW_S,
+-                            interrupt=typed_waiting,
++                            interrupt=interrupted,
+                         )
+                         if not text and typed_waiting():
+                             text = take_typed() or ""
+diff --git a/tests/test_safety.py b/tests/test_safety.py
+new file mode 100644
+index 0000000..d56f8cc
+--- /dev/null
++++ b/tests/test_safety.py
+@@ -0,0 +1,208 @@
++"""Run: python -m unittest discover -s tests -v   (no microphone or Claude needed)."""
++import queue
++import sys
++import threading
++import time
++import types
++import unittest
++from unittest import mock
++
++import config
++import jarvis
++import tools
++from tools import _confirm
++
++
++class Agent:
++    first_token_ms = None
++
++    def __init__(self, call=None):
++        self.call, self.heard, self.result = call, [], None
++
++    def respond(self, text, on_sentence=None, emit=None):
++        self.heard.append(text)
++        if self.call:
++            self.result = tools.execute(*self.call)
++        return "Very good."
++
++    def reset(self):
++        pass
++
++
++class Speaker:
++    def __init__(self):
++        self.said = []
++
++    def say(self, text):
++        self.said.append(text)
++
++
++def quiet(*_):
++    pass
++
++
++class Confirmation(unittest.TestCase):
++    def setUp(self):
++        _confirm.cancel()
++        self.ran = []
++        fake = {n: (lambda _n=n, **kw: self.ran.append((_n, kw)) or f"{_n} done")
++                for n in ("system_control", "tv", "forget", "discord_message",
++                          "discord_confirm", "set_timer")}
++        # pywin32 only exists on Windows, so stand in for the Discord driver.
++        discord = types.SimpleNamespace(
++            pending=lambda: {"recipient": "Sam", "message": "hello"})
++        for p in (mock.patch.dict(sys.modules, {"tools._discord": discord}),
++                  mock.patch.object(tools, "_discord", discord, create=True)):
++            p.start()
++            self.addCleanup(p.stop)
++        patcher = mock.patch.dict(tools.DISPATCH, fake)
++        patcher.start()
++        self.addCleanup(patcher.stop)
++
++    def ask(self, name, args):
++        speaker = Speaker()
++        agent = Agent((name, args))
++        jarvis.handle(agent, "do the thing", speaker, emit=quiet)
++        return agent, speaker
++
++    def say(self, text):
++        agent = Agent()
++        reply = jarvis.handle(agent, text, Speaker(), emit=quiet)
++        return agent, reply
++
++    def test_risky_actions_do_not_run_without_yes(self):
++        for name, args in (("system_control", {"action": "sleep"}),
++                           ("system_control", {"action": "lock"}),
++                           ("tv", {"action": "power_off"}),
++                           ("forget", {"description": "my job"}),
++                           ("discord_confirm", {"send": True})):
++            _confirm.cancel()
++            agent, speaker = self.ask(name, args)
++            self.assertEqual(self.ran, [], name)
++            self.assertIn("NOT DONE", agent.result)
++            self.assertIn("say yes", speaker.said[-1].lower())
++
++    def test_yes_runs_it_without_asking_the_model(self):
++        self.ask("system_control", {"action": "sleep"})
++        agent, reply = self.say("Yes.")
++        self.assertEqual(self.ran, [("system_control", {"action": "sleep"})])
++        self.assertEqual(agent.heard, [])
++        self.assertIn("system_control done", reply)
++
++    def test_anything_else_cancels(self):
++        self.ask("system_control", {"action": "sleep"})
++        agent, _ = self.say("no thanks")
++        self.assertEqual(agent.heard, ["no thanks"])
++        self.say("yes")
++        self.assertEqual(self.ran, [])
++
++    def test_stale_yes_does_nothing(self):
++        self.ask("system_control", {"action": "sleep"})
++        with mock.patch("time.monotonic", return_value=time.monotonic() + 61):
++            self.say("yes")
++        self.assertEqual(self.ran, [])
++
++    def test_second_risky_action_cannot_replace_the_first(self):
++        self.ask("system_control", {"action": "lock"})
++        _confirm.guard("system_control", {"action": "sleep"}, self.fail)
++        self.say("yes")
++        self.assertEqual(self.ran, [("system_control", {"action": "lock"})])
++
++    def test_harmless_actions_run_at_once(self):
++        for name, args in (("system_control", {"action": "volume_up"}),
++                           ("set_timer", {"seconds": 5}),
++                           ("discord_confirm", {"send": False})):
++            self.ask(name, args)
++        self.assertEqual(len(self.ran), 3)
++
++    def test_discord_readback_is_from_jarvis_and_restage_is_blocked(self):
++        staged = {"recipient": "Sam", "message": "running late"}
++        module = types.SimpleNamespace(pending=lambda: staged)
++        with mock.patch.object(tools, "_discord", module, create=True), \
++                mock.patch.dict(sys.modules, {"tools._discord": module}):
++            agent, speaker = self.ask("discord_message",
++                                      {"recipient": "Sam", "message": "running late"})
++            self.assertIn("Sam", speaker.said[-1])
++            self.assertIn("running late", speaker.said[-1])
++            _confirm.guard("discord_message", {"recipient": "Eve", "message": "x"}, self.fail)
++        self.say("yes send it")
++        self.assertEqual(self.ran[-1], ("discord_confirm", {"send": True}))
++
++    def test_installers_are_gated_ordinary_apps_are_not(self):
++        from tools import open_app
++        opened = []
++        with mock.patch.dict(tools.DISPATCH,
++                             {"open_app": lambda **kw: opened.append(kw) or "ok"}), \
++                mock.patch.object(open_app, "resolve",
++                                  lambda n: (n, {"name": n})):
++            self.ask("open_app", {"app_name": "Uninstall Zoom"})
++            self.ask("open_app", {"app_name": "vlc setup"})
++            self.assertEqual(opened, [])
++            _confirm.cancel()
++            self.ask("open_app", {"app_name": "Notepad"})
++        self.assertEqual(opened, [{"app_name": "Notepad"}])
++
++
++class Pause(unittest.TestCase):
++    def test_stop_listening_closes_the_mic_and_resume_reopens(self):
++        log = []
++
++        class Detector:
++            stream = object()
++
++            def __enter__(self):
++                return self
++
++            def __exit__(self, *e):
++                pass
++
++            def close(self):
++                if not log or log[-1] != "closed":
++                    log.append("closed")
++
++            def wait_for_wake(self, interrupt=None):
++                log.append("listening")
++                if log.count("listening") == 1:
++                    return 0.9
++                stop.set()
++                return None
++
++        class FakeSpeaker(Speaker):
++            def start(self): pass
++            def wait(self): pass
++            def shutdown(self): pass
++
++        stop, paused = threading.Event(), threading.Event()
++        states = []
++
++        def emit(kind, payload):
++            if kind == "state":
++                states.append(payload)
++                if payload == "PAUSED":
++                    threading.Timer(0.2, paused.clear).start()
++
++        fakes = {
++            "audio.speak": types.SimpleNamespace(Speaker=FakeSpeaker),
++            "audio.wake": types.SimpleNamespace(WakeWordDetector=Detector),
++            "brain.agent": types.SimpleNamespace(Agent=Agent),
++            "brain.transcribe": types.SimpleNamespace(warm_up=lambda: None),
++            "watcher": types.SimpleNamespace(DownloadWatcher=lambda **kw: mock.Mock()),
++        }
++        with mock.patch.dict(sys.modules, fakes), \
++                mock.patch.object(config, "WEB_ENABLED", False), \
++                mock.patch.object(jarvis, "capture_utterance",
++                                  lambda *a, **kw: "Stop listening."):
++            jarvis.run_voice_loop(emit=emit, should_stop=stop.is_set,
++                                  text_queue=queue.Queue(), paused=paused)
++        self.assertEqual(log, ["listening", "closed", "listening"])
++        self.assertIn("PAUSED", states)
++
++
++class Defaults(unittest.TestCase):
++    def test_phone_access_is_off_by_default(self):
++        source = (config.PROJECT_ROOT / "config.py").read_text(encoding="utf-8")
++        self.assertIn("\nWEB_ENABLED = False", source)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tools/__init__.py b/tools/__init__.py
+index 7e622a9..5bbcd5e 100644
+--- a/tools/__init__.py
++++ b/tools/__init__.py
+@@ -63,7 +63,10 @@ _discover()
+ 
+ def execute(name: str, arguments: dict) -> str:
+     """Run one tool by name. Raises KeyError if it is not a local tool."""
+-    return DISPATCH[name](**arguments)
++    from tools import _confirm
++
++    run = DISPATCH[name]  # KeyError for an unknown tool, before anything else
++    return _confirm.guard(name, arguments, lambda: run(**arguments))
+ 
+ 
+ def names() -> list[str]:
+diff --git a/tools/_confirm.py b/tools/_confirm.py
+new file mode 100644
+index 0000000..b50eadb
+--- /dev/null
++++ b/tools/_confirm.py
+@@ -0,0 +1,112 @@
++"""Spoken confirmation for risky actions, enforced here rather than by Claude.
++
++A gated tool call does not run. It is held, JARVIS asks about it in its own
++words, and it runs only if the very next thing the user says is an explicit
++yes. That answer never reaches the model, so the model cannot confirm for you.
++"""
++
++import re
++import time
++
++TIMEOUT_S = 60.0
++
++YES = {"yes", "yes please", "yes sir", "yes do it", "do it", "confirm",
++       "confirmed", "go ahead", "yes go ahead", "send it", "yes send it"}
++
++_INSTALLER = re.compile(r"uninstall|\binstall|setup", re.IGNORECASE)
++
++_pending: dict | None = None
++
++
++def cancel() -> None:
++    global _pending
++    _pending = None
++
++
++def _live() -> dict | None:
++    if _pending and time.monotonic() - _pending["at"] > TIMEOUT_S:
++        cancel()
++    return _pending
++
++
++def _describe(name: str, args: dict) -> str | None:
++    """What to ask about, or None if this call needs no confirmation."""
++    if name == "system_control" and args.get("action") in ("lock", "sleep"):
++        return f"{args['action']} this computer"
++    if name == "tv" and args.get("action") == "power_off":
++        return "turn the TV off"
++    if name == "forget":
++        return f"erase what I remember about {args.get('description')}"
++    if name == "discord_confirm" and args.get("send"):
++        from tools import _discord
++
++        item = _discord.pending()
++        if item:
++            return f"send {item['recipient']} this message: {item['message']}"
++    if name == "open_app":
++        from tools import open_app
++
++        asked = str(args.get("app_name", ""))
++        match = open_app.resolve(asked)
++        found = match[1]["name"] if match else asked
++        if _INSTALLER.search(found) or _INSTALLER.search(asked):
++            return f"open {found}, which installs or removes software"
++    return None
++
++
++def _hold(name: str, args: dict, what: str) -> None:
++    global _pending
++    _pending = {"name": name, "args": dict(args), "what": what,
++                "at": time.monotonic(), "asked": False}
++
++
++def guard(name: str, args: dict, run):
++    """Run the tool now, or hold it until the user says yes."""
++    waiting = _live()
++    what = _describe(name, args)
++
++    # Restaging while a send is awaiting a yes would change what gets sent.
++    if waiting and (what or name == "discord_message"):
++        return ("NOT DONE. Another action is still waiting for the user's "
++                "answer. Do not retry.")
++    if what:
++        _hold(name, args, what)
++        return ("NOT DONE. JARVIS will ask the user to confirm this itself. "
++                "Do not retry, do not ask, and do not claim it happened.")
++
++    result = run()
++    if name == "discord_message":
++        # Staged, not sent. Hold the send so one spoken yes completes it.
++        what = _describe("discord_confirm", {"send": True})
++        if what:
++            _hold("discord_confirm", {"send": True}, what)
++            return ("STAGED but NOT SENT. JARVIS will read it back and ask "
++                    "the user itself. Do not call discord_confirm to send.")
++    return result
++
++
++def question() -> str | None:
++    """The question to speak, once per held action."""
++    waiting = _live()
++    if not waiting or waiting["asked"]:
++        return None
++    waiting["asked"] = True
++    return f"Shall I {waiting['what']}? Say yes to confirm."
++
++
++def answer(text: str) -> str | None:
++    """Feed the user's next words in. Returns a reply if they confirmed."""
++    waiting = _live()
++    if not waiting:
++        return None
++    cancel()
++    heard = " ".join(re.sub(r"[^a-z ]+", " ", text.lower()).split())
++    if heard not in YES:
++        return None
++
++    from tools import DISPATCH
++
++    try:
++        return f"Done. {DISPATCH[waiting['name']](**waiting['args'])}."
++    except Exception as exc:
++        return f"That did not work. {exc}"
+diff --git a/ui.py b/ui.py
+index 5b2aee6..4abc4c8 100644
+--- a/ui.py
++++ b/ui.py
+@@ -51,6 +51,7 @@ STATE_STYLE = {
+     # Follow-up looks like listening but calmer, so a glance tells you
+     # whether he is still in the conversation or has dropped to standby.
+     "FOLLOW_UP": ("LISTENING · GO ON", ACCENT,      0.58, 0.3),
++    "PAUSED":    ("PAUSED · MIC OFF", TEXT_DIM,     0.45, 0.0),
+ }
+ 
+ 
+@@ -177,6 +178,7 @@ class JarvisUI:
+         # synchronisation story between the Tk thread and the engine.
+         self.text_queue: queue.Queue = queue.Queue()
+         self.stop_flag = threading.Event()
++        self.paused = threading.Event()
+ 
+         self.root = tk.Tk()
+         self.root.title("JARVIS")
+@@ -199,6 +201,7 @@ class JarvisUI:
+         self._build_input()
+ 
+         self.root.bind("<Escape>", lambda _e: self.close())
++        self.root.bind("<Control-p>", lambda _e: self.toggle_pause())
+         # Ctrl-L focuses the box from anywhere; Escape inside it hands focus
+         # back so the window shortcuts work again.
+         self.root.bind("<Control-l>", lambda _e: self.entry.focus_set())
+@@ -231,6 +234,11 @@ class JarvisUI:
+             btn.bind("<Enter>", lambda e: e.widget.config(fg=ACCENT))
+             btn.bind("<Leave>", lambda e: e.widget.config(fg=TEXT_DIM))
+ 
++        self.pause_btn = tk.Label(bar, text="Pause", bg=BG, fg=TEXT_DIM,
++                                  font=("Consolas", 10), cursor="hand2")
++        self.pause_btn.pack(side="right", padx=(0, 16))
++        self.pause_btn.bind("<Button-1>", lambda _e: self.toggle_pause())
++
+         # Frameless windows get no OS drag, so implement it: record the
+         # click offset, then move the window by the pointer delta.
+         def press(event):
+@@ -242,7 +250,7 @@ class JarvisUI:
+             self.root.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
+ 
+         for widget in (bar, *bar.winfo_children()):
+-            if isinstance(widget, tk.Label) and widget.cget("text") in ("✕", "–"):
++            if isinstance(widget, tk.Label) and widget.cget("text") in ("✕", "–", "Pause"):
+                 continue
+             widget.bind("<Button-1>", press, add="+")
+             widget.bind("<B1-Motion>", drag, add="+")
+@@ -353,6 +361,7 @@ class JarvisUI:
+                     on_level=on_level,
+                     should_stop=self.stop_flag.is_set,
+                     text_queue=self.text_queue,
++                    paused=self.paused,
+                 )
+             except Exception as exc:
+                 self.events.put(("error", f"engine stopped: {exc}"))
+@@ -370,6 +379,8 @@ class JarvisUI:
+                     self.reactor.set_level(payload)
+                 elif kind == "state":
+                     self.reactor.set_state(payload)
++                    self.pause_btn.config(
++                        text="Resume" if self.paused.is_set() else "Pause")
+                     label, colour, *_ = STATE_STYLE.get(
+                         payload, STATE_STYLE["IDLE"])
+                     self.status.config(text=label, fg=colour)
+@@ -413,6 +424,14 @@ class JarvisUI:
+ 
+     # -- window controls ---------------------------------------------------
+ 
++    def toggle_pause(self) -> None:
++        if self.paused.is_set():
++            self.paused.clear()
++            self.pause_btn.config(text="Pause")
++        else:
++            self.paused.set()
++            self.pause_btn.config(text="Resume")
++
+     def minimize(self) -> None:
+         # overrideredirect windows cannot iconify normally on Windows; drop
+         # the override, iconify, and restore it when the window is remapped.
+@@ -451,4 +470,7 @@ if __name__ == "__main__":
+             "    python setup.py\n\n"
+             "It takes about a minute.")
+         sys.exit(1)
+-    JarvisUI().run()
++    app = JarvisUI()
++    if "--minimized" in sys.argv:
++        app.root.after(200, app.minimize)
++    app.run()
